@@ -1,6 +1,61 @@
 # FrameRelay
 
-Linux 父子进程间的定长帧传输实验。用同一条 SPSC 队列比较先生成再拷贝和直接填充共享槽位两种路径。
+Linux 单机帧分发与录制实验。包含两条独立路径：独立进程使用 Unix 域套接字和 memfd 做多订阅者分发；父子进程使用 SPSC 环形队列做拷贝对比。两者的基准不能混用。配套 [ChronoLog](https://github.com/Baipanda/ChronoLog)。
+
+## 两个仓库一起运行
+
+Linux x86-64，GCC 9+、CMake 3.16+、Python 3.8+、zlib 开发包。两个仓库在同一父目录时，从父目录执行下面的命令。
+
+```sh
+for project in FrameRelay ChronoLog; do
+  cmake -S "$project" -B "$project/build" -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$project/build" -j2
+  (cd "$project/build" && ctest --output-on-failure)
+done
+timeout 30 python3 FrameRelay/roundtrip.py FrameRelay/build ChronoLog/build/archive
+```
+
+联调脚本使用临时目录和独立套接字名。模拟相机发 120 帧，每帧 64 KiB，间隔时间戳为 10 ms。一个预览端故意不排空输出，另一个订阅端把数据交给录制进程。每 8 帧同步一次，1 MiB 分段，共 8 段。关闭录制进程后，读取 [300000, 690000] 微秒，经过 playback 主题重新发布，末端逐字节核对 40 帧。一次实测访问 3 个段，扫描 41 条，最后一条用于判断超过上界。
+
+```text
+camera → broker ┬→ preview (latest)
+                └→ recorder (record) → pipe → archive record
+archive replay → pipe → publisher → broker → playback subscriber
+```
+
+管道协议为小端 uint64 时间戳（微秒）、uint32 负载长度、1 B 至 1 MiB 的原始数据。每个流对应一个主题，文件里不保存主题名。
+
+## 手动运行
+
+在本仓库编译后，分别启动下面三个终端。第三个终端的输入为上述二进制帧流，也可由 archive replay 生成。
+
+```sh
+./build/broker demo
+./build/frame demo sub camera 0 latest > preview.bin
+./build/frame demo pub camera < frames.bin
+./build/frame demo stats
+```
+
+订阅参数为主题、接收帧数（0 表示持续接收）、策略、可选的处理延迟毫秒数。看到 ready 后再发布。固定接收条数时，如果发生丢帧，需要继续发布才能退出。
+
+|策略|订阅者还没确认上一帧时|
+|---|---|
+|drop|跳过新到帧|
+|latest|最多暂存一个共享引用，用最新帧覆盖待发送帧|
+|record|每个主题一个录制订阅者，发布者等待确认，并发发布请求会被拒绝|
+
+### 从一帧追踪资源生命周期
+
+1. client.cpp 创建 memfd，映射并填充后撤销写映射，加上禁止写入及改变大小的 seals。
+2. wire.hpp 用 SOCK_SEQPACKET 传递 64 字节本机控制消息及 SCM_RIGHTS 描述符。Broker 校验长度、文件类型及 seals，不映射帧正文。每个接收端以只读方式映射同一个文件。
+3. broker.cpp 用 poll 驱动连接。每个订阅者至多一帧在途。对 record 复制发布端套接字描述符以避免连接号复用，ACK 后释放，录制连接中断时回送失败。预览不会拖住录制。
+4. stats 中 published 是接纳的帧数，delivered 按订阅者计发送次数，dropped 统计忙时丢弃、覆盖和发送失败；待发送引用随断连释放，未计入 dropped。
+
+边界：仅面向同用户的可信本机进程，最多 128 个连接。record 确认的是订阅端写完输出流，不保证磁盘持久化。录制订阅者未注册时不会自动缓存；已注册但卡住时发布会等待，调用方需设置外部超时。每帧一次 memfd 分配，进出管道仍有拷贝。
+
+**排查练习**　读 test_bus.py 中录制端被终止的用例，在发送确认前暂停订阅端，观察 /proc 下各进程的 fd 数。尝试增加确认超时，并验证旧确认不会错误释放下一帧。
+
+## 父子进程基准
 
 ## 构建与运行
 
