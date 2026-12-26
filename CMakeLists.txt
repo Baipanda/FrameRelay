@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(FrameRelay LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+add_compile_options(-Wall -Wextra -Wpedantic)
+add_executable(relay main.cpp)
+enable_testing()
+add_test(NAME regression COMMAND relay test)
+set_tests_properties(regression PROPERTIES TIMEOUT 20)
